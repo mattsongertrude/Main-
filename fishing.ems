@@ -1,0 +1,82 @@
+// Pixel Worlds Auto Fishing - EMScript (optimized)
+// Templates to capture: "strike_logo" (required), "catch_screen" (optional, for early-exit)
+
+// --- config (adjust to your screen) ---
+var castX = 640; var castY = 450;
+var hookX = 640; var hookY = 550;
+var reelX = 640; var reelY = 600;
+
+var biteTimeoutMs   = 5000;   // max wait for strike before giving up
+var reelMaxIters    = 80;     // hard cap on reel taps
+var reelDelayMinMs  = 160;
+var reelDelayJitter = 120;    // 0..jitter added to delay
+var cycleDelayMinMs = 500;
+var cycleDelayJitter= 800;
+
+// --- precomputed (avoid reallocating every cycle/tap) ---
+var castPt  = Point(castX, castY);
+var hookPt  = Point(hookX, hookY);
+var reelPt  = Point(reelX, reelY);
+var catchPt = Point(hookX, hookY + 50);
+
+var castParam  = CParam.hold(80).repeat(1).delay(300);
+var hookParam  = CParam.hold(100);
+var reelParam  = CParam.hold(60).random(20);
+var catchParam = CParam.hold(150);
+
+var region = Region.deviceReg().middle();
+
+// --- stats ---
+var casts = 0;
+var strikes = 0;
+var missed = 0;
+
+fun fishOnce() {
+    casts = casts + 1;
+
+    // Cast and start scanning for strike immediately - find() polls during its timeout,
+    // so a pre-delay just wastes time we could be detecting in.
+    click(castPt, castParam);
+    Con.out("Cast #" + casts);
+
+    var strike = region.find("strike_logo", biteTimeoutMs);
+    if (strike) {
+        strikes = strikes + 1;
+        Con.out("Strike! " + strikes + "/" + casts);
+        click(hookPt, hookParam);
+        delay(700);
+    } else {
+        // No bite - skip the reel phase entirely instead of tapping a hook that isn't there.
+        missed = missed + 1;
+        Con.out("No strike (missed " + missed + ")");
+        delay(400);
+        return;
+    }
+
+    Con.out("Reeling...");
+    for (var i = 0; i < reelMaxIters; i = i + 1) {
+        click(reelPt, reelParam);
+        delay(reelDelayMinMs + Math.random() * reelDelayJitter);
+
+        // Cheap periodic check for catch UI so we can stop spamming once the fish is landed.
+        // 50ms find = effectively a single-frame probe; only run every 8 taps to keep tap cadence.
+        if (i > 8 && i % 8 == 0) {
+            if (region.find("catch_screen", 50)) {
+                Con.out("Catch screen detected at tap " + i);
+                break;
+            }
+        }
+    }
+
+    click(catchPt, catchParam);
+    delay(1200);
+}
+
+fun main() {
+    while (true) {
+        fishOnce();
+        delay(cycleDelayMinMs + Math.random() * cycleDelayJitter);
+    }
+}
+
+main();
