@@ -1,1 +1,1 @@
-"""Handler modules for the Telegram moderation bot."""
+"""Varek — handler modules for the iron-guardian Telegram bot."""

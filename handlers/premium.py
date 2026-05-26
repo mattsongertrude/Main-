@@ -1,4 +1,8 @@
-"""Welcome system, broadcasts, scheduled messages, night mode, VIP, reputation, alerts, auto-purge."""
+"""Varek — premium features.
+
+Welcome system, broadcast tool, scheduled messages, night mode, VIP, admin
+alerts, reputation, and retroactive auto-purge — gated by tier in commands.py.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -12,13 +16,12 @@ from telegram import (
     Update,
     User,
 )
-from telegram.constants import ChatMemberStatus
 from telegram.error import Forbidden, TelegramError
 from telegram.ext import ContextTypes
 
 import database as db
-
-BROADCAST_COOLDOWN = timedelta(hours=24)
+from config import BROADCAST_COOLDOWN_HOURS, REP_COOLDOWN_HOURS
+from i18n import t
 
 
 # ---------------- Welcome ----------------
@@ -27,7 +30,10 @@ async def send_welcome(context: ContextTypes.DEFAULT_TYPE, chat: Chat, user: Use
     group = await db.get_group(chat.id)
     if not group or not group.get("welcome_message"):
         return
-    members = await context.bot.get_chat_member_count(chat.id)
+    try:
+        members = await context.bot.get_chat_member_count(chat.id)
+    except TelegramError:
+        members = 0
     text = (
         group["welcome_message"]
         .replace("{name}", user.full_name)
@@ -64,18 +70,13 @@ async def dm_rules(context: ContextTypes.DEFAULT_TYPE, chat: Chat, user: User) -
             f"📜 Rules for {chat.title}:\n\n{group['rules_message']}",
         )
     except (Forbidden, TelegramError):
-        # User hasn't started the bot — silently ignore.
         pass
 
 
 # ---------------- Broadcast ----------------
 
-async def run_broadcast(
-    context: ContextTypes.DEFAULT_TYPE,
-    group_id: int,
-    admin_id: int,
-    text: str,
-) -> tuple[int, int]:
+async def run_broadcast(context: ContextTypes.DEFAULT_TYPE, group_id: int,
+                         admin_id: int, text: str) -> tuple[int, int]:
     sent = 0
     failed = 0
     member_ids = await db.group_member_ids(group_id)
@@ -85,7 +86,7 @@ async def run_broadcast(
             sent += 1
         except (Forbidden, TelegramError):
             failed += 1
-        await asyncio.sleep(0.05)  # be polite to Telegram
+        await asyncio.sleep(0.05)
     await db.record_broadcast(group_id, admin_id, text, sent, failed)
     return sent, failed
 
@@ -94,8 +95,11 @@ async def can_broadcast(group_id: int) -> bool:
     last = await db.last_broadcast(group_id)
     if not last:
         return True
-    last_time = datetime.fromisoformat(last["timestamp"])
-    return datetime.utcnow() - last_time >= BROADCAST_COOLDOWN
+    try:
+        last_time = datetime.fromisoformat(last["timestamp"])
+    except (ValueError, TypeError):
+        return True
+    return datetime.utcnow() - last_time >= timedelta(hours=BROADCAST_COOLDOWN_HOURS)
 
 
 # ---------------- Scheduled messages ----------------
@@ -104,7 +108,10 @@ async def scheduler_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
     pending = await db.pending_scheduled()
     now = datetime.utcnow()
     for item in pending:
-        when = datetime.fromisoformat(item["scheduled_time"])
+        try:
+            when = datetime.fromisoformat(item["scheduled_time"])
+        except (ValueError, TypeError):
+            continue
         if when <= now:
             try:
                 await context.bot.send_message(item["group_id"], item["message_text"])
@@ -129,9 +136,9 @@ async def night_mode_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
             continue
         should_be_active = _in_window(now, start_t, end_t)
         if should_be_active and not g.get("night_mode_active"):
-            await _enter_night_mode(context, g["group_id"])
+            await _enter_night_mode(context, g["group_id"], g.get("language", "en"))
         elif not should_be_active and g.get("night_mode_active"):
-            await _exit_night_mode(context, g["group_id"])
+            await _exit_night_mode(context, g["group_id"], g.get("language", "en"))
 
 
 def _parse_time(s: str) -> time | None:
@@ -148,7 +155,7 @@ def _in_window(now: time, start: time, end: time) -> bool:
     return now >= start or now < end
 
 
-async def _enter_night_mode(context: ContextTypes.DEFAULT_TYPE, group_id: int) -> None:
+async def _enter_night_mode(context: ContextTypes.DEFAULT_TYPE, group_id: int, lang: str) -> None:
     await db.update_group(group_id, night_mode_active=1)
     try:
         await context.bot.set_chat_permissions(
@@ -166,12 +173,12 @@ async def _enter_night_mode(context: ContextTypes.DEFAULT_TYPE, group_id: int) -
                 can_add_web_page_previews=False,
             ),
         )
-        await context.bot.send_message(group_id, "🌙 Night mode enabled — media & links restricted.")
+        await context.bot.send_message(group_id, t("night_mode_on", lang=lang))
     except TelegramError:
         pass
 
 
-async def _exit_night_mode(context: ContextTypes.DEFAULT_TYPE, group_id: int) -> None:
+async def _exit_night_mode(context: ContextTypes.DEFAULT_TYPE, group_id: int, lang: str) -> None:
     await db.update_group(group_id, night_mode_active=0)
     try:
         await context.bot.set_chat_permissions(
@@ -189,34 +196,34 @@ async def _exit_night_mode(context: ContextTypes.DEFAULT_TYPE, group_id: int) ->
                 can_add_web_page_previews=True,
             ),
         )
-        await context.bot.send_message(group_id, "☀️ Night mode lifted — all permissions restored.")
+        await context.bot.send_message(group_id, t("night_mode_off", lang=lang))
     except TelegramError:
         pass
 
 
 # ---------------- Reputation ----------------
 
-async def give_rep(
-    context: ContextTypes.DEFAULT_TYPE,
-    giver_id: int,
-    target_id: int,
-    chat_id: int,
-) -> str:
+async def give_rep(context: ContextTypes.DEFAULT_TYPE, giver_id: int,
+                   target_id: int, chat_id: int) -> str:
+    group = await db.get_group(chat_id)
+    lang = (group or {}).get("language", "en")
     giver = await db.ensure_member(giver_id, chat_id)
     if giver.get("last_rep_given"):
-        last = datetime.fromisoformat(giver["last_rep_given"])
-        if datetime.utcnow() - last < timedelta(hours=24):
-            remaining = timedelta(hours=24) - (datetime.utcnow() - last)
-            hours = int(remaining.total_seconds() // 3600)
-            return f"You can give rep again in ~{hours}h."
+        try:
+            last = datetime.fromisoformat(giver["last_rep_given"])
+            if datetime.utcnow() - last < timedelta(hours=REP_COOLDOWN_HOURS):
+                remaining = timedelta(hours=REP_COOLDOWN_HOURS) - (datetime.utcnow() - last)
+                hours = max(1, int(remaining.total_seconds() // 3600))
+                return t("rep_cooldown", lang=lang, hours=hours)
+        except (ValueError, TypeError):
+            pass
     await db.update_member(giver_id, chat_id, last_rep_given=datetime.utcnow().isoformat())
     new_rep = await db.increment_member(target_id, chat_id, "reputation", 1)
 
-    group = await db.get_group(chat_id)
     threshold = (group or {}).get("rep_threshold", 0)
     if threshold and new_rep >= threshold:
         target = await db.get_member(target_id, chat_id)
-        if not target.get("is_vip"):
+        if target and not target.get("is_vip"):
             await db.update_member(target_id, chat_id, is_vip=1)
             try:
                 await context.bot.send_message(
@@ -225,7 +232,7 @@ async def give_rep(
                 )
             except TelegramError:
                 pass
-    return f"+1 rep given. Total: {new_rep}"
+    return t("rep_given", lang=lang, total=new_rep)
 
 
 # ---------------- Admin alerts ----------------
@@ -246,7 +253,7 @@ async def alert_admins(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: s
         if admin.user.is_bot:
             continue
         try:
-            await context.bot.send_message(admin.user.id, f"🚨 Alert: {text}", reply_markup=kb)
+            await context.bot.send_message(admin.user.id, f"🚨 Varek alert: {text}", reply_markup=kb)
         except (Forbidden, TelegramError):
             continue
 
@@ -256,52 +263,54 @@ async def alert_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not query:
         return
     await query.answer()
-    _, action, chat_id_str = query.data.split(":")
+    parts = query.data.split(":")
+    if len(parts) != 3:
+        return
+    _, action, chat_id_str = parts
     chat_id = int(chat_id_str)
+    group = await db.get_group(chat_id)
+    lang = (group or {}).get("language", "en")
     if action == "lock":
         await db.update_group(chat_id, lockdown_active=1)
         try:
             await context.bot.set_chat_permissions(
                 chat_id, ChatPermissions(can_send_messages=False),
             )
-            await context.bot.send_message(chat_id, "🔒 Lockdown enabled by an admin.")
+            await context.bot.send_message(chat_id, t("lockdown_enabled", lang=lang))
         except TelegramError:
             pass
-        await query.edit_message_text("Lockdown enabled.")
+        try:
+            await query.edit_message_text("Lockdown enabled.")
+        except TelegramError:
+            pass
     elif action == "ignore":
-        await query.edit_message_text("Alert dismissed.")
+        try:
+            await query.edit_message_text("Alert dismissed.")
+        except TelegramError:
+            pass
     elif action == "logs":
         since = datetime.utcnow() - timedelta(hours=1)
         logs = await db.recent_logs(chat_id, since)
         if not logs:
-            await query.edit_message_text("No logs in the last hour.")
+            try:
+                await query.edit_message_text("No logs in the last hour.")
+            except TelegramError:
+                pass
             return
         text = "\n".join(
             f"{l['timestamp'][:19]} [{l['action_type']}] {l['target_user_id']} — {l['reason']}"
             for l in logs[-15:]
         )
-        await query.edit_message_text(f"Recent logs:\n<pre>{text}</pre>", parse_mode="HTML")
+        try:
+            await query.edit_message_text(f"Recent logs:\n<pre>{text}</pre>", parse_mode="HTML")
+        except TelegramError:
+            pass
 
 
 # ---------------- Auto-purge retroactive ----------------
 
-async def purge_user_messages(
-    context: ContextTypes.DEFAULT_TYPE,
-    chat_id: int,
-    user_id: int,
-) -> int:
-    """Delete every tracked message id we have for this user. Telegram's API
-    doesn't let us enumerate messages by author, so we can only delete what
-    we've recorded since the bot was added. Returns the count attempted."""
-    conn = await db.db()
-    async with conn.execute(
-        """SELECT stat_id FROM message_stats WHERE group_id = ? AND user_id = ?""",
-        (chat_id, user_id),
-    ) as cur:
-        rows = await cur.fetchall()
-    await db.messages_purge_user(chat_id, user_id)
-    # message_stats doesn't store telegram message_id intentionally to keep the
-    # schema in the spec; the retroactive purge therefore only clears our local
-    # stats history. Group admins can still use the auto-purge timer for real
-    # deletions going forward.
-    return len(rows)
+async def purge_user_messages(context: ContextTypes.DEFAULT_TYPE,
+                              chat_id: int, user_id: int) -> int:
+    """Clear tracked stats for the user (Telegram's API does not let bots
+    enumerate every message a user has sent)."""
+    return await db.messages_purge_user(chat_id, user_id)
